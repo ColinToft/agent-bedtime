@@ -22,6 +22,58 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 source "$CONFIG_FILE"
 
+# Read stdin so we can inspect the prompt and transcript (and discard the rest)
+STDIN_JSON=$(cat /dev/stdin)
+
+# Skip agent-generated prompts. Signals:
+#   1. Content starts with <task-notification> (background task/agent completions,
+#      Monitor tool events) — isMeta is unset on these, so tag is the only signal.
+#   2. Content starts with <bash-stderr> (background bash stderr).
+#   3. Transcript has a matching user entry with isMeta=true (scheduled wakeups,
+#      /loop autonomous loops, local-command caveats).
+#   4. The most recent non-user entry is type=system, subtype=scheduled_task_fire
+#      (fallback when entry isn't written yet at hook time).
+PROMPT=$(printf '%s' "$STDIN_JSON" | /usr/bin/python3 -c "import json,sys; print(json.load(sys.stdin).get('prompt',''))" 2>/dev/null)
+case "$PROMPT" in
+    "<task-notification>"*|"<bash-stderr>"*)
+        exit 0
+        ;;
+esac
+
+IS_AGENT=$(/usr/bin/python3 -c '
+import json, sys
+try:
+    payload = json.loads(sys.stdin.read())
+    path = payload.get("transcript_path", "")
+    prompt = payload.get("prompt", "")
+    if not path:
+        sys.exit(0)
+    with open(path) as f:
+        entries = [json.loads(l) for l in f.read().splitlines() if l.strip()]
+    # Signal 3: matching user entry already in transcript with isMeta=true
+    if prompt:
+        for e in reversed(entries):
+            if e.get("type") == "user" and e.get("message", {}).get("content") == prompt:
+                if e.get("isMeta"):
+                    print("true")
+                    sys.exit(0)
+                break
+    # Signal 4: most recent non-user entry is a scheduled_task_fire
+    for e in reversed(entries):
+        if e.get("type") == "user":
+            continue
+        if e.get("type") == "system" and e.get("subtype") == "scheduled_task_fire":
+            print("true")
+            sys.exit(0)
+        break
+    print("false")
+except Exception:
+    print("false")
+' <<< "$STDIN_JSON" 2>/dev/null)
+if [ "$IS_AGENT" = "true" ]; then
+    exit 0
+fi
+
 # Current time as minutes since midnight
 NOW=$(( 10#$(date +%H) * 60 + 10#$(date +%M) ))
 
@@ -86,8 +138,6 @@ echo "$(date '+%Y-%m-%d %H:%M:%S')" >> "$VIOLATIONS_FILE"
 
 # Count tonight's violations
 COUNT=$(wc -l < "$VIOLATIONS_FILE" | tr -d ' ')
-
-cat /dev/stdin > /dev/null
 
 # Current time for the message
 CURRENT_TIME=$(date '+%H:%M')
