@@ -22,6 +22,86 @@ if [ ! -f "$CONFIG_FILE" ]; then
 fi
 source "$CONFIG_FILE"
 
+# Read stdin once so we can use the prompt + transcript path below.
+# (Previously the hook just drained stdin further down to prevent
+# SIGPIPE; we now actually use the contents.)
+STDIN_JSON=$(cat /dev/stdin)
+
+# Skip agent-generated prompts. Without this, every wakeup-fired
+# scheduled task or background-task notification counts as a violation
+# while the user is asleep. Signals (any one is enough):
+#   1. Content starts with <task-notification> (background task/agent
+#      completions, Monitor tool events).
+#   2. Content starts with <bash-stderr> (background bash stderr).
+#   3. Transcript has a matching user entry with isMeta=true (scheduled
+#      wakeups, /loop autonomous loops, local-command caveats). Race-y
+#      because the entry may not be committed at hook-fire time.
+#   4. The most recent non-user entry is type=system,
+#      subtype=scheduled_task_fire — fallback when signal 3 loses to the
+#      transcript-write race.
+#   5. Some prior assistant tool_use has an `input.prompt` matching the
+#      current prompt text (ScheduleWakeup, CronCreate, etc). The
+#      tool_use was committed long before the wakeup actually fires, so
+#      this signal is race-free even when 3/4 miss.
+PROMPT=$(echo "$STDIN_JSON" | /usr/bin/python3 -c "import json,sys; print(json.load(sys.stdin).get('prompt',''))" 2>/dev/null)
+case "$PROMPT" in
+    "<task-notification>"*|"<bash-stderr>"*)
+        exit 0
+        ;;
+esac
+
+IS_AGENT=$(/usr/bin/python3 -c '
+import json, sys
+try:
+    payload = json.loads(sys.stdin.read())
+    path = payload.get("transcript_path", "")
+    prompt = payload.get("prompt", "")
+    if not path:
+        sys.exit(0)
+    with open(path) as f:
+        entries = [json.loads(l) for l in f.read().splitlines() if l.strip()]
+    # Signal 3
+    if prompt:
+        for e in reversed(entries):
+            if e.get("type") == "user" and e.get("message", {}).get("content") == prompt:
+                if e.get("isMeta"):
+                    print("true")
+                    sys.exit(0)
+                break
+    # Signal 4
+    for e in reversed(entries):
+        if e.get("type") == "user":
+            continue
+        if e.get("type") == "system" and e.get("subtype") == "scheduled_task_fire":
+            print("true")
+            sys.exit(0)
+        break
+    # Signal 5: any prior assistant tool_use has an input.prompt
+    # matching the current prompt — catches ScheduleWakeup, CronCreate,
+    # /loop, and any other agent-fire mechanism that takes a prompt
+    # arg, without needing to enumerate them.
+    if prompt:
+        for e in entries:
+            if e.get("type") != "assistant":
+                continue
+            content = e.get("message", {}).get("content", [])
+            if not isinstance(content, list):
+                continue
+            for blk in content:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                tool_prompt = blk.get("input", {}).get("prompt")
+                if isinstance(tool_prompt, str) and tool_prompt == prompt:
+                    print("true")
+                    sys.exit(0)
+    print("false")
+except Exception:
+    print("false")
+' <<< "$STDIN_JSON" 2>/dev/null)
+if [ "$IS_AGENT" = "true" ]; then
+    exit 0
+fi
+
 # Current time as minutes since midnight
 NOW=$(( 10#$(date +%H) * 60 + 10#$(date +%M) ))
 
@@ -86,8 +166,6 @@ echo "$(date '+%Y-%m-%d %H:%M:%S')" >> "$VIOLATIONS_FILE"
 
 # Count tonight's violations
 COUNT=$(wc -l < "$VIOLATIONS_FILE" | tr -d ' ')
-
-cat /dev/stdin > /dev/null
 
 # Current time for the message
 CURRENT_TIME=$(date '+%H:%M')
